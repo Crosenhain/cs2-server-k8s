@@ -38,4 +38,4 @@ jobs:
           shellcheck -S error scripts/install_docker.sh scripts/watcher.sh
 
       - name: Python syntax
-        run: python3 -m py_compile scripts/workshop.py scripts/rcon.py
+        run: python3 -m py_compile scripts/workshop.py scripts/rcon.py scripts/addons.py

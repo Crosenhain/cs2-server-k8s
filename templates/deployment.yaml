@@ -1,4 +1,7 @@
 ---
+{{- if and .Values.addons.counterstrikesharp.enabled (not .Values.addons.metamod.enabled)}}
+{{- fail "addons.counterstrikesharp.enabled requires addons.metamod.enabled: CounterStrikeSharp loads as a MetaMod plugin." }}
+{{- end}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -130,6 +133,21 @@ spec:
               value: {{.Values.env.removeAppmanifestOnStart | quote}}
             - name: VALIDATE_ON_START
               value: {{.Values.env.performValidationOnStart | quote}}
+            - name: ADDONS_METAMOD_ENABLED
+              value: {{.Values.addons.metamod.enabled | quote}}
+            - name: ADDONS_CSS_ENABLED
+              value: {{.Values.addons.counterstrikesharp.enabled | quote}}
+            - name: ADDONS_CSS_WITH_RUNTIME
+              value: {{.Values.addons.counterstrikesharp.withRuntime | quote}}
+            - name: ADDONS_METAMOD_VERSION
+              value: {{.Values.addons.metamod.version | quote}}
+            - name: ADDONS_CSS_VERSION
+              value: {{.Values.addons.counterstrikesharp.version | quote}}
+            # The whole list as JSON. A list of structs does not survive being
+            # flattened into one env var per field, and the entrypoint has a JSON
+            # parser (addons.py) but no YAML one.
+            - name: ADDONS_PLUGINS_JSON
+              value: {{.Values.addons.plugins | toJson | quote}}
           {{- if .Values.probes.startup.enabled}}
           startupProbe:
             tcpSocket:
@@ -171,6 +189,9 @@ spec:
             - name: install-script
               mountPath: /home/cs2-modded-server/workshop.py
               subPath: workshop.py
+            - name: install-script
+              mountPath: /home/cs2-modded-server/addons.py
+              subPath: addons.py
       volumes:
         - name: cs2-data
           hostPath:

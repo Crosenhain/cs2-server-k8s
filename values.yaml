@@ -63,6 +63,61 @@ env:
   passWorkshopCollection: false
   removeAppmanifestOnStart: false
   performValidationOnStart: false
+# MetaMod:Source and CounterStrikeSharp. Both off by default: the chart has
+# never shipped them, an addon framework is the usual reason a CS2 server stops
+# booting after a game update, and a server that loads no plugins should not pay
+# ~80 MB of downloads on a cold volume to find that out.
+# Everything lands under game/csgo/addons/ on the persisted data volume and is
+# re-checked every boot, because app_update restores gameinfo.gi and can
+# overwrite game/csgo.
+# An install failure NEVER fails the boot - the server comes up vanilla and
+# passes all three probes, because they only check that the game port opened. A
+# mods-enabled server showing 1/1 Running may be running no mods at all; the
+# WARNING block in the pod log is the only signal.
+addons:
+  metamod:
+    enabled: false
+    # The build to install, spelled as it appears in the listing at
+    # https://mms.alliedmods.net/mmsdrop/2.0/ - the file there is
+    # mmsource-<version>-linux.tar.gz. A bare "1462" means the same thing.
+    # Build numbers are NOT contiguous (git1400, git1404 and git1408 have never
+    # existed), so copy one that is really in the listing.
+    # "latest" re-resolves from mmsource-latest-linux instead: handy right after
+    # a CS2 update, but it also lets an upstream regression onto this server
+    # without you choosing it.
+    version: "2.0.0-git1462"
+  counterstrikesharp:
+    # CounterStrikeSharp loads as a MetaMod plugin, so this needs metamod.enabled
+    # as well. Enabling it alone fails the chart render rather than installing a
+    # framework that cannot load.
+    enabled: false
+    # A release tag from github.com/roflmuffin/CounterStrikeSharp without the
+    # leading "v". "latest" asks the GitHub releases API, which allows 60
+    # unauthenticated calls an hour per source IP - the answer is cached for six
+    # hours on the data volume so a CrashLoopBackOff cannot spend the whole quota
+    # and then never resolve again.
+    version: "1.0.374"
+    # The with-runtime build bundles .NET. The plain one needs a matching runtime
+    # already in the image (1.0.374 targets net10.0), and this image has none.
+    # Leave this on unless you build your own image.
+    withRuntime: true
+  # Archives unpacked over game/csgo/ after the frameworks, in list order.
+  #   name    required, [A-Za-z0-9._-]+. The state key, so renaming reinstalls.
+  #   url     required, http(s). .zip, .tar.gz, .tar.bz2 and .tar.xz all work.
+  #   sha256  optional, checked before anything on disk is touched. Without it
+  #           the url IS the version - change the url to reinstall.
+  #   dest    optional, relative to game/csgo. Empty works it out from the
+  #           archive: a top level of addons/ unpacks over game/csgo, one of
+  #           counterstrikesharp/ over addons/, anything else goes into
+  #           addons/counterstrikesharp/plugins.
+  # Removing an entry uninstalls it on the next boot. These archives run as code
+  # inside your server - only list ones you trust, and set sha256 when the url is
+  # not immutable.
+  plugins: []
+  # - name: cs2-retakes
+  #   url: https://github.com/.../CS2Retakes-1.2.3.zip
+  #   sha256: ""
+  #   dest: ""
 # TCP probes against the game/RCON port. That is the honest signal: the server
 # opens it only once it has a level loaded, and a server that never gets there
 # has a completely EMPTY /proc/net/tcp.

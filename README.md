@@ -6,6 +6,7 @@ Reusable Helm chart for deploying a Counter-Strike 2 dedicated server on Kuberne
 - **Auto-Update Watcher**: CronJob checks for game updates and restarts the server if empty.
 - **Flexible Secrets**: Support for existing Kubernetes Secrets or Helm-managed ones.
 - **Persistent Data**: HostPath mapping for server files and custom content.
+- **Optional Mods**: MetaMod:Source and CounterStrikeSharp, version-pinned, plus arbitrary plugin archives.
 
 ## Prerequisites
 - Kubernetes cluster
@@ -22,6 +23,12 @@ Reusable Helm chart for deploying a Counter-Strike 2 dedicated server on Kuberne
 | `service.port` | Game port (TCP/UDP) | `27015` |
 | `secrets.existingSecret` | Name of pre-created secret | `nil` |
 | `persistence.dataHostPath` | Path to CS2 game files | `/path/to/local/data-cs2/game/` |
+| `addons.metamod.enabled` | Install MetaMod:Source | `false` |
+| `addons.metamod.version` | Drop build to pin, or `latest` | `2.0.0-git1462` |
+| `addons.counterstrikesharp.enabled` | Install CounterStrikeSharp (needs MetaMod) | `false` |
+| `addons.counterstrikesharp.version` | Release tag without `v`, or `latest` | `1.0.374` |
+| `addons.counterstrikesharp.withRuntime` | Use the build that bundles .NET | `true` |
+| `addons.plugins` | Plugin archives to download and unpack | `[]` |
 | `nodeSelector` | Pin pod to specific node | `{}` |
 | `watcher.enabled` | Enable update checker | `true` |
 | `watcher.schedule` | Cron schedule for update check | `*/15 * * * *` |
@@ -112,6 +119,103 @@ on every boot. Both default to off and should stay off outside of recovery:
 When an update genuinely wedges (`Error! App '730' state is 0x6`), the
 entrypoint escalates on its own: validate, then clear the pending download
 state, and only then remove the appmanifest.
+
+## MetaMod & CounterStrikeSharp
+
+Both are off by default. `addons.metamod.enabled` installs MetaMod:Source;
+`addons.counterstrikesharp.enabled` installs CounterStrikeSharp on top of it and
+requires MetaMod, so enabling it alone fails the chart render rather than
+installing a framework that cannot load.
+
+Everything lands under `game/csgo/addons/` on the persisted data volume, and
+`addons/.chart-addons.json` records what is installed. Both are re-checked on
+every boot, because `app_update` restores `gameinfo.gi` and can overwrite
+`game/csgo`. A boot where nothing has changed downloads nothing.
+
+### An install failure never fails the boot
+
+If a download or an extract goes wrong the server comes up **vanilla**, and all
+three probes pass, because they only check that the game port opened. A
+mods-enabled server showing `1/1 Running` may be running no mods at all. The
+`WARNING:` block in the pod log is the only signal, along with `meta list` over
+RCON.
+
+That is the deliberate trade. A half-installed MetaMod stops the server binding
+its socket, so failing loudly instead would turn a bad five minutes at
+AlliedMods into forty minutes of `CrashLoopBackOff`. An install that cannot
+finish rolls back whatever it had written, and `gameinfo.gi` is only patched when
+a complete MetaMod is actually on disk.
+
+### Versions
+
+`addons.metamod.version` is a build as spelled in the listing at
+<https://mms.alliedmods.net/mmsdrop/2.0/>. Build numbers there are **not
+contiguous** — `git1400`, `git1404` and `git1408` have never existed — so copy
+one that is really in the listing rather than inventing it. A bare `1462` means
+the same as `2.0.0-git1462`.
+
+`addons.counterstrikesharp.version` is a GitHub release tag without the leading
+`v`. `withRuntime` picks the build that bundles .NET; the plain build needs a
+matching runtime already in the image, and this image has none.
+
+Either may be set to `latest` to re-resolve on every boot. That is convenient
+right after a CS2 update and it also lets an upstream regression onto the server
+without you choosing it. The GitHub API allows 60 unauthenticated calls an hour
+per source IP, so the answer is cached for six hours on the data volume —
+otherwise a pod in `CrashLoopBackOff` would spend the whole quota in half an hour
+and then never resolve again.
+
+### Your custom_files still win
+
+The addon install runs **before** the `custom_files` merge, so anything you ship
+there overwrites what the archives contain rather than being reset every boot.
+That matters for `addons/counterstrikesharp/configs/admins.json`, your plugin
+configs, and MetaMod's `metaplugins.ini`, all of which ship with defaults inside
+the archives.
+
+### Plugins
+
+`addons.plugins` is a list of archives unpacked after the frameworks, in order:
+
+```yaml
+addons:
+  plugins:
+    - name: cs2-retakes
+      url: https://github.com/.../CS2Retakes-1.2.3.zip
+      sha256: ""
+      dest: ""
+```
+
+`name` must match `[A-Za-z0-9._-]+` and is the key the install is recorded
+under, so renaming an entry reinstalls it. Without a `sha256` the URL itself is
+the version — change the URL to pull a new build. An empty `dest` is worked out
+from the archive: a top level of `addons/` unpacks over `game/csgo`, one of
+`counterstrikesharp/` over `addons/`, anything else goes into
+`addons/counterstrikesharp/plugins`. Removing an entry from the list uninstalls
+it on the next boot.
+
+These archives run as code inside your server. Only list ones you trust, and set
+`sha256` when the URL is not immutable.
+
+### Disabling
+
+Setting `enabled: false` does more than stop installing. In Source 2 the
+`gameinfo.gi` SearchPaths entry *is* the loader, so the entrypoint removes it and
+deletes the framework's own files — including
+`addons/metamod/counterstrikesharp.vdf`, without which CounterStrikeSharp would
+keep loading. Your `configs/` and `plugins/` directories are kept, because they
+hold your admin list and generated plugin config.
+
+### CS2 updates break mods
+
+A CS2 update usually breaks MetaMod and CounterStrikeSharp until AlliedModders
+and roflmuffin ship rebuilds, and the watcher will restart the pod onto that
+update as soon as the server is empty. The watcher knows nothing about mods and
+deliberately does not check them. With a pinned version the pod comes back with a
+MetaMod that no longer matches the engine; with `latest` it comes back with
+whatever is newest, which on the day of an update is often still the broken one.
+The mitigation is operational — set `watcher.enabled: false` during a known
+breaking window, and bump the pin once upstream has shipped.
 
 ## Health Probes
 

@@ -225,8 +225,42 @@ cp -v /steamcmd/linux64/steamclient.so /home/${user}/.steam/sdk64/steamclient.so
 # https://discord.com/channels/1160907911501991946/1160907912445710479/1417806634503372851
 cp -v /home/${user}/cs2/game/bin/linuxsteamrt64/*.so  /home/${user}/cs2/game/csgo/bin/linuxsteamrt64/
 
+# --- MetaMod / CounterStrikeSharp ---------------------------------------------
+# Two call sites, because the custom_files merge has to sit between them.
+#
+# `install` runs BEFORE the merge so that operator config in custom_files wins
+# over the defaults the archives ship - CounterStrikeSharp's configs/ and
+# MetaMod's metaplugins.ini would otherwise be reset on every boot. It is also
+# after the app_update ladder above, which restores gameinfo.gi and can
+# overwrite game/csgo wholesale.
+#
+# Neither is ever fatal. The startup probe only knows whether the game port
+# opened, and a half-installed MetaMod is an excellent way to make sure it never
+# does - which would turn "no plugins" into forty minutes of CrashLoopBackOff.
+# addons.py rolls back anything it could not finish; these warnings are the only
+# signal that it did.
+ADDONS_HELPER="$(cd "$(dirname "$0")" && pwd)/addons.py"
+CSGO_DIR="/home/${user}/cs2/game/csgo"
+
+if ! python3 "$ADDONS_HELPER" install --game-dir "$CSGO_DIR"; then
+    echo "WARNING: addon install failed; the server is booting WITHOUT mods."
+    echo "WARNING: it will still pass its probes and report Running - the reason"
+    echo "WARNING: is in the lines above this one."
+fi
+
 echo "Merging in custom files"
 cp -RT /home/custom_files/ /home/${user}/cs2/game/csgo/
+
+# AFTER the merge: an operator shipping their own gameinfo.gi in custom_files
+# has just replaced the patched one, and in Source 2 that SearchPaths entry IS
+# the loader - there is no server-plugin vdf. addons.py only patches when a
+# complete MetaMod is actually on disk, and removes the entry when it is not, so
+# the engine is never pointed at an addons/metamod that is missing or half
+# written.
+if ! python3 "$ADDONS_HELPER" gameinfo --game-dir "$CSGO_DIR"; then
+    echo "WARNING: could not update gameinfo.gi; MetaMod will not load."
+fi
+# --- end MetaMod / CounterStrikeSharp -----------------------------------------
 
 chown -R ${user}:${user} /home/${user}
 
@@ -415,6 +449,20 @@ echo "Boot map: ${EFFECTIVE_MAP}   mapgroup: ${EFFECTIVE_MAP_GROUP}"
 
 cd /home/${user}/cs2 || exit
 
+# CounterStrikeSharp runs a bundled .NET, and .NET's globalization layer dlopens
+# the OS libicu - the with-runtime bundle ships everything EXCEPT that. With no
+# ICU on the image the whole plugin host fails to initialise, which looks
+# identical to "CounterStrikeSharp is broken". Invariant mode makes
+# culture-sensitive string handling ASCII-only, which a plugin doing locale-aware
+# comparison will notice, and which still beats loading no plugins at all.
+CS2_LAUNCH_ENV=()
+if [[ -x "/home/${user}/cs2/game/csgo/addons/counterstrikesharp/dotnet/dotnet" ]] &&
+   ! ldconfig -p 2>/dev/null | grep -q 'libicuuc\.so'; then
+    echo "WARNING: CounterStrikeSharp is installed but this image has no libicu."
+    echo "WARNING: starting .NET in invariant globalization mode."
+    CS2_LAUNCH_ENV+=(DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1)
+fi
+
 echo "Starting server on $PUBLIC_IP:$PORT"
 # https://developer.valvesoftware.com/wiki/Counter-Strike_2/Dedicated_Servers#Command-Line_Parameters
 CS2_ARGS=(
@@ -466,6 +514,9 @@ for arg in "${CS2_ARGS[@]}"; do
     esac
     SAFE_ARGS+=("$arg")
 done
-echo ./game/bin/linuxsteamrt64/cs2 "${SAFE_ARGS[@]}"
-sudo -u $user ./game/bin/linuxsteamrt64/cs2 "${CS2_ARGS[@]}"
+# `env` unconditionally, even when the array is empty: sudo resets the
+# environment, and a second copy of this line under an `if` is a copy that
+# drifts. env execs the binary, so no extra process is left behind.
+echo env "${CS2_LAUNCH_ENV[@]}" ./game/bin/linuxsteamrt64/cs2 "${SAFE_ARGS[@]}"
+sudo -u $user env "${CS2_LAUNCH_ENV[@]}" ./game/bin/linuxsteamrt64/cs2 "${CS2_ARGS[@]}"
 
