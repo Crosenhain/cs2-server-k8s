@@ -188,11 +188,22 @@ addons:
 
 `name` must match `[A-Za-z0-9._-]+` and is the key the install is recorded
 under, so renaming an entry reinstalls it. Without a `sha256` the URL itself is
-the version — change the URL to pull a new build. An empty `dest` is worked out
-from the archive: a top level of `addons/` unpacks over `game/csgo`, one of
-`counterstrikesharp/` over `addons/`, anything else goes into
-`addons/counterstrikesharp/plugins`. Removing an entry from the list uninstalls
-it on the next boot.
+the version — change the URL to pull a new build. A `sha256:` prefix is accepted.
+
+An empty `dest` is worked out from what the archive contains, because
+CounterStrikeSharp only loads `plugins/<Dir>/<Dir>.dll` and putting files
+anywhere else fails silently:
+
+| Archive top level | Unpacked into |
+|---|---|
+| `addons/…` | `game/csgo` |
+| `counterstrikesharp/…` | `addons/` |
+| `OnePlugin/OnePlugin.dll` | `plugins/` — already wrapped |
+| `Foo.dll`, `lang/`, … | `plugins/Foo/` — bare release zip |
+
+The bare case is named after the dll rather than after `name`, since that is the
+directory name CounterStrikeSharp looks for. Set `dest` explicitly to override
+any of this. Removing an entry from the list uninstalls it on the next boot.
 
 These archives run as code inside your server. Only list ones you trust, and set
 `sha256` when the URL is not immutable.

@@ -172,15 +172,19 @@ def archive_kind(path):
     raise ValueError("unrecognised archive format")
 
 
-def extract_zip(path, dest):
+def extract_zip(path, dest, written=None):
     """Unpack preserving the recorded unix mode.
 
     ZipFile.extract() does not restore permission bits, and the
     CounterStrikeSharp with-runtime build ships 16 files at 0755 - the dotnet
     muxer, createdump, and the runtime .so files. Extracting those 0644 is the
     difference between a plugin host that starts and one that does not.
+
+    Every file written is appended to `written` (relative to dest) as it goes, so
+    a caller can undo exactly what a half-finished extract left behind.
     """
-    created = set()
+    if written is None:
+        written = []
     with zipfile.ZipFile(path) as zf:
         bad = zf.testzip()
         if bad is not None:
@@ -191,24 +195,23 @@ def extract_zip(path, dest):
             if stat.S_ISLNK(mode):
                 warn("skipping symlink in archive: %s" % info.filename)
                 continue
-            top = info.filename.strip("/").split("/")[0]
-            if top:
-                created.add(top)
             if info.is_dir():
                 os.makedirs(target, exist_ok=True)
                 continue
             os.makedirs(os.path.dirname(target), exist_ok=True)
+            written.append(info.filename.strip("/"))
             with zf.open(info) as src, open(target, "wb") as dst:
                 shutil.copyfileobj(src, dst)
             # external_attr is 0 for zips written by some Windows tools; leave
             # the umask default there rather than chmod 000.
             if mode & 0o777:
                 os.chmod(target, mode & 0o777)
-    return created
+    return written
 
 
-def extract_tar(path, dest):
-    created = set()
+def extract_tar(path, dest, written=None):
+    if written is None:
+        written = []
     with tarfile.open(path, "r:*") as tf:
         members = []
         for member in tf.getmembers():
@@ -216,12 +219,11 @@ def extract_tar(path, dest):
             if member.issym() or member.islnk():
                 link_base = os.path.dirname(member.name)
                 safe_target(dest, os.path.join(link_base, member.linkname))
-            top = member.name.strip("/").split("/")[0]
-            if top:
-                created.add(top)
+            if member.isfile():
+                written.append(member.name.strip("/"))
             members.append(member)
         tf.extractall(dest, members=members)
-    return created
+    return written
 
 
 def verify_archive(path):
@@ -241,12 +243,12 @@ def verify_archive(path):
     return kind
 
 
-def extract(path, dest):
+def extract(path, dest, written=None):
     kind = archive_kind(path)
     os.makedirs(dest, exist_ok=True)
     if kind == "zip":
-        return extract_zip(path, dest)
-    return extract_tar(path, dest)
+        return extract_zip(path, dest, written)
+    return extract_tar(path, dest, written)
 
 
 # --- state --------------------------------------------------------------------
@@ -268,6 +270,7 @@ def load_state(addons_dir):
 def save_state(addons_dir, state):
     """temp + os.replace, same as workshop.py: a pod killed mid-write must not
     leave a truncated state file that re-downloads everything on every boot."""
+    os.makedirs(addons_dir, exist_ok=True)
     path = state_path(addons_dir)
     tmp = path + ".tmp"
     with open(tmp, "w") as fh:
@@ -276,8 +279,20 @@ def save_state(addons_dir, state):
     os.replace(tmp, path)
 
 
+# Never removable, however they end up in a recorded path list. "addons" as an
+# owned path is what an earlier version of this script recorded for a plugin
+# archive rooted at addons/ - honouring it would delete both frameworks and this
+# script's own state file.
+UNREMOVABLE = {"", ".", "addons", "addons/" + STATE_FILE}
+
+
 def remove_paths(game_dir, rel_paths):
     for rel in rel_paths:
+        rel = str(rel).strip("/")
+        if rel in UNREMOVABLE or rel.startswith(".."):
+            warn("refusing to remove %r - it is not a path any one component owns."
+                 % (rel or "the game directory"))
+            continue
         target = os.path.join(game_dir, rel)
         if os.path.isdir(target) and not os.path.islink(target):
             shutil.rmtree(target, ignore_errors=True)
@@ -286,6 +301,27 @@ def remove_paths(game_dir, rel_paths):
                 os.remove(target)
             except OSError:
                 pass
+
+
+def prune_empty_dirs(game_dir, rel_paths):
+    """Drop directories a removed plugin left behind, deepest first. Stops at any
+    directory that still has something in it, and never touches game_dir or
+    addons/ themselves."""
+    root = os.path.realpath(game_dir)
+    seen = set()
+    for rel in rel_paths:
+        d = os.path.dirname(str(rel).strip("/"))
+        while d and d not in UNREMOVABLE:
+            seen.add(d)
+            d = os.path.dirname(d)
+    for rel in sorted(seen, key=lambda x: x.count("/"), reverse=True):
+        target = os.path.realpath(os.path.join(game_dir, rel))
+        if not target.startswith(root + os.sep) or not os.path.isdir(target):
+            continue
+        try:
+            os.rmdir(target)
+        except OSError:
+            pass
 
 
 # --- version resolution -------------------------------------------------------
@@ -449,7 +485,9 @@ def read_plugins():
             continue
         name = str(entry.get("name") or "").strip()
         url = str(entry.get("url") or "").strip()
-        sha256 = str(entry.get("sha256") or "").strip()
+        # A "sha256:" prefix is how GitHub and OCI digests are usually written,
+        # so accept it rather than skipping the plugin over notation.
+        sha256 = re.sub(r"(?i)^sha256:", "", str(entry.get("sha256") or "").strip())
         dest = str(entry.get("dest") or "").strip().strip("/")
         if not PLUGIN_NAME_RE.match(name):
             warn("plugin name %r must match [A-Za-z0-9._-]+; skipping." % name)
@@ -471,20 +509,39 @@ def read_plugins():
     return valid
 
 
-def plugin_dest(game_dir, created, dest_rel):
-    """Where a plugin archive unpacks when dest is empty, from what it contains.
+def plugin_dest(name, members, dest_rel):
+    """Where a plugin archive unpacks when dest is empty, worked out from what it
+    actually contains.
 
-    A CounterStrikeSharp release normally ships addons/counterstrikesharp/
-    plugins/<Name>/ and belongs at game/csgo. One that unpacks bare belongs in
-    the plugins directory.
+    CounterStrikeSharp only loads plugins/<Dir>/<Dir>.dll, so getting this wrong
+    is silent: the files land on disk and nothing ever loads them. The shapes
+    that turn up in the wild:
+
+      addons/...              a full tree      -> game/csgo
+      counterstrikesharp/...  half a tree      -> addons/
+      OnePlugin/OnePlugin.dll already wrapped  -> plugins/
+      Foo.dll, lang/, ...     bare contents    -> plugins/<Foo>/
+
+    The last one is the common case for a GitHub release zip, and the wrapper
+    directory has to be named after the dll, not after the values entry, because
+    that is the name CounterStrikeSharp looks for.
     """
     if dest_rel:
         return dest_rel
-    if created == {"addons"}:
+    tops = {m.strip("/").split("/")[0] for m in members if m.strip("/")}
+    if tops == {"addons"}:
         return ""
-    if created == {"counterstrikesharp"}:
+    if tops == {"counterstrikesharp"}:
         return "addons"
-    return "addons/counterstrikesharp/plugins"
+    plugins = "addons/counterstrikesharp/plugins"
+    # A single top-level directory is already the wrapper.
+    if len(tops) == 1 and not any(m.strip("/") == list(tops)[0] for m in members):
+        return plugins
+    root_dlls = [m for m in members
+                 if "/" not in m.strip("/") and m.lower().endswith(".dll")]
+    if len(root_dlls) == 1:
+        return "%s/%s" % (plugins, os.path.basename(root_dlls[0])[:-4])
+    return "%s/%s" % (plugins, name)
 
 
 def install_plugin(game_dir, addons_dir, state, entry, work_dir):
@@ -500,33 +557,36 @@ def install_plugin(game_dir, addons_dir, state, entry, work_dir):
 
     archive = fetch_verified(entry["url"], work_dir, entry["sha256"] or None)
 
-    # Peek before committing so an archive with no explicit dest lands in the
-    # right place, and so the paths it owns can be recorded for later removal.
+    # Peek before committing, so an archive with no explicit dest lands somewhere
+    # CounterStrikeSharp will actually look.
     kind = archive_kind(archive)
     if kind == "zip":
         with zipfile.ZipFile(archive) as zf:
-            tops = {n.strip("/").split("/")[0] for n in zf.namelist() if n.strip("/")}
+            members = [n for n in zf.namelist() if n.strip("/")]
     else:
         with tarfile.open(archive, "r:*") as tf:
-            tops = {m.name.strip("/").split("/")[0] for m in tf if m.name.strip("/")}
+            members = [m.name for m in tf if m.name.strip("/")]
 
-    dest_rel = plugin_dest(game_dir, tops, entry["dest"])
+    dest_rel = plugin_dest(name, members, entry["dest"])
     dest = safe_target(game_dir, dest_rel) if dest_rel else game_dir
-    owned = [os.path.join(dest_rel, t) if dest_rel else t for t in sorted(tops)]
 
     if isinstance(current, dict) and current.get("paths"):
         # Clear what the previous version of this plugin put down, so an upgrade
         # that renames files does not leave the old ones loading alongside.
         remove_paths(game_dir, current["paths"])
+        prune_empty_dirs(game_dir, current["paths"])
 
-    installed[name] = {"state": "installing", "want": want, "paths": owned}
+    installed[name] = {"state": "installing", "want": want, "paths": []}
     state["plugins"] = installed
     save_state(addons_dir, state)
 
+    written = []
     try:
-        extract(archive, dest)
+        extract(archive, dest, written)
     except Exception:
-        remove_paths(game_dir, owned)
+        partial = [os.path.join(dest_rel, w) if dest_rel else w for w in written]
+        remove_paths(game_dir, partial)
+        prune_empty_dirs(game_dir, partial)
         warn("rolled back the %s install." % name)
         raise
     finally:
@@ -535,6 +595,10 @@ def install_plugin(game_dir, addons_dir, state, entry, work_dir):
         except OSError:
             pass
 
+    # Own the individual FILES, never a directory. A plugin archive rooted at
+    # addons/ would otherwise record "addons" as its own, and removing it would
+    # take both frameworks and this script's state file with it.
+    owned = [os.path.join(dest_rel, w) if dest_rel else w for w in written]
     installed[name] = {"state": "ok", "want": want, "paths": owned,
                        "at": int(time.time())}
     state["plugins"] = installed
@@ -552,6 +616,7 @@ def prune_plugins(game_dir, addons_dir, state, wanted_names):
         entry = installed.get(name)
         if isinstance(entry, dict) and entry.get("paths"):
             remove_paths(game_dir, entry["paths"])
+            prune_empty_dirs(game_dir, entry["paths"])
         del installed[name]
         log("Removed plugin %s (no longer in addons.plugins)." % name)
     state["plugins"] = installed

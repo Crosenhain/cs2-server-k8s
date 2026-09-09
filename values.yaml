@@ -106,13 +106,18 @@ addons:
   #   url     required, http(s). .zip, .tar.gz, .tar.bz2 and .tar.xz all work.
   #   sha256  optional, checked before anything on disk is touched. Without it
   #           the url IS the version - change the url to reinstall.
-  #   dest    optional, relative to game/csgo. Empty works it out from the
-  #           archive: a top level of addons/ unpacks over game/csgo, one of
-  #           counterstrikesharp/ over addons/, anything else goes into
-  #           addons/counterstrikesharp/plugins.
+  #   dest    optional, relative to game/csgo. Empty works it out from what the
+  #           archive contains, because CounterStrikeSharp only ever loads
+  #           plugins/<Dir>/<Dir>.dll and getting it wrong is silent:
+  #             addons/...              -> game/csgo
+  #             counterstrikesharp/...  -> addons/
+  #             OnePlugin/OnePlugin.dll -> plugins/  (already wrapped)
+  #             Foo.dll, lang/, ...     -> plugins/Foo/  (bare release zip)
+  #           The bare case is named after the dll, not after `name`, since that
+  #           is the directory name CounterStrikeSharp looks for.
   # Removing an entry uninstalls it on the next boot. These archives run as code
   # inside your server - only list ones you trust, and set sha256 when the url is
-  # not immutable.
+  # not immutable (a "sha256:" prefix is accepted).
   plugins: []
   # - name: cs2-retakes
   #   url: https://github.com/.../CS2Retakes-1.2.3.zip
