@@ -36,9 +36,21 @@ Reusable Helm chart for deploying a Counter-Strike 2 dedicated server on Kuberne
 
 ## Update Watcher
 
-The CronJob compares the installed build id against Steam's. When they differ it
-asks the server over RCON how many humans are connected and only restarts an
-empty server.
+The CronJob decides whether an update is out from two signals, and either one
+can trigger a restart:
+
+- **Valve's `ISteamApps/UpToDateCheck`**, given the `PatchVersion` from
+  `game/csgo/steam.inf`. This is the check that makes Steam turn away newer
+  clients (`Bad host version` in the server log), so it flips as soon as an
+  update is live. It is the primary signal.
+- **The public build id**, from steamcmd if the image has it, otherwise from
+  api.steamcmd.net. This also catches depot updates that leave `PatchVersion`
+  alone, but api.steamcmd.net can lag a day behind Steam. Build ids only
+  increase, so a remote id below the installed one is treated as a stale
+  source and ignored. Only a higher one counts.
+
+When an update is out it asks the server over RCON how many humans are
+connected and only restarts an empty server.
 
 If RCON cannot be reached it defers and records a counter on the Deployment
 (`cs2-watcher/rcon-fail-count`). After `watcher.blindRestartAfterFailures`
@@ -46,11 +58,18 @@ consecutive failures it restarts anyway, so a broken RCON does not mean the
 server silently stops updating forever. Set the value to `0` to never restart
 without a confirmed player count.
 
-It also records `cs2-watcher/last-restart-build`. If it already restarted for a
-given build and the install is still behind, the update is failing inside the
-pod and it stops restarting rather than kicking players in a loop — check the
-server pod log for `Error! App '730' state is 0x6` and
+It also records `cs2-watcher/last-restart-build`: `patch-<version>` when Valve
+called for the restart, `build-<id>` when only the build id did. If it already
+restarted for that update and the install is still behind, the update is failing
+inside the pod and it stops restarting rather than kicking players in a loop —
+check the server pod log for `Error! App '730' state is 0x6` and
 `/home/steam/Steam/logs/content_log.txt`.
+
+The watcher restarts the server through the Kubernetes API. Under a default-deny
+egress NetworkPolicy, allow the API server's endpoint address on 6443
+(`kubectl get endpointslice -n default -l kubernetes.io/service-name=kubernetes`),
+not `10.43.0.1:443`, because the Service is DNATed before policy is evaluated. A
+blocked API server shows as `restart patch failed with HTTP 000`.
 
 ### RCON ban penalty
 
