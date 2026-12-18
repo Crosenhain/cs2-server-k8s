@@ -10,6 +10,8 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 SERVER_DIR=${SERVER_DIR:-"/home/steam/cs2"}
 SA_DIR=${SA_DIR:-"/var/run/secrets/kubernetes.io/serviceaccount"}
 KUBE_API=${KUBE_API:-"https://kubernetes.default.svc"}
+STEAM_WEB_API=${STEAM_WEB_API:-"https://api.steampowered.com"}
+STEAMCMD_NET_API=${STEAMCMD_NET_API:-"https://api.steamcmd.net"}
 CS2_APPID=730
 
 echo "[Watcher] Starting check..."
@@ -19,39 +21,99 @@ ls -F "$SERVER_DIR" | head -n 10
 # Find manifest file
 MANIFEST_FILE=$(find "$SERVER_DIR" -name "appmanifest_${CS2_APPID}.acf" | head -n 1)
 if [ -f "$MANIFEST_FILE" ]; then
-    LOCAL_BUILD_ID=$(grep 'buildid' "$MANIFEST_FILE" | grep -oP '"buildid"\s*"\K\d+' | tr -d '\r\n')
+    LOCAL_BUILD_ID=$(grep -oP '"buildid"\s*"\K\d+' "$MANIFEST_FILE" | head -n 1)
     echo "[Watcher] Found manifest: $MANIFEST_FILE (Local ID: $LOCAL_BUILD_ID)"
+    # Steam rewrites the manifest with buildid 0 while it re-installs from
+    # scratch (the server's "removing appmanifest" recovery path). That is an
+    # install in progress, not a build to compare against.
+    if [[ "$LOCAL_BUILD_ID" == "0" ]]; then
+        echo "[Watcher] Build id 0: an install is in progress. Ignoring the build id."
+        LOCAL_BUILD_ID=""
+    fi
 else
     echo "[Watcher] Warning: appmanifest_${CS2_APPID}.acf not found."
     echo "[Watcher] Debug: Contents of $SERVER_DIR/steamapps:"
     ls -F "$SERVER_DIR/steamapps" 2>/dev/null | head -n 10
 fi
 
+# Two independent signals decide whether an update is out. Either one can call
+# for a restart, and UPDATE_TARGET names what the restart is for.
+#
+# 1. Valve's ISteamApps/UpToDateCheck, fed the PatchVersion from steam.inf. It
+#    is the same check that makes Steam turn away clients on a newer version
+#    ("Bad host version" in the server log), so it flips as soon as an update
+#    is live. This is the primary signal.
+# 2. The public build id. It also catches depot updates that leave PatchVersion
+#    alone, but its fallback source, api.steamcmd.net, can lag by a day: on
+#    2026-12-17 it still served the previous build 21h after Valve shipped the
+#    next one. Build ids only ever increase, so a remote id below the installed
+#    one is a stale source, not a downgrade, and only a higher one counts.
+UPDATE_TARGET=""
+SIGNALS=0
+
+STEAM_INF="$SERVER_DIR/game/csgo/steam.inf"
+PATCH_VERSION=$(grep -oP '^PatchVersion=\K[0-9.]+' "$STEAM_INF" 2>/dev/null | head -n 1)
+if [ -n "$PATCH_VERSION" ]; then
+    # UpToDateCheck takes the PatchVersion without its dots: 1.42.0.2 -> 14202.
+    # Prints "current", or the version Valve now requires.
+    VALVE_RESULT=$(python3 -c "
+import json, sys, urllib.request
+url = sys.argv[1] + '/ISteamApps/UpToDateCheck/v1/?appid=$CS2_APPID&version=' + sys.argv[2]
+r = json.load(urllib.request.urlopen(url, timeout=20))['response']
+if not r.get('success'):
+    sys.exit(1)
+print('current' if r['up_to_date'] else r['required_version'])
+" "$STEAM_WEB_API" "${PATCH_VERSION//./}" 2>/dev/null)
+    if [[ "$VALVE_RESULT" == "current" ]]; then
+        echo "[Watcher] Valve: PatchVersion $PATCH_VERSION is current."
+        SIGNALS=$((SIGNALS + 1))
+    elif [[ "$VALVE_RESULT" =~ ^[0-9]+$ ]]; then
+        echo "[Watcher] Valve: PatchVersion $PATCH_VERSION is out of date; servers now need version $VALVE_RESULT."
+        UPDATE_TARGET="patch-$VALVE_RESULT"
+        SIGNALS=$((SIGNALS + 1))
+    else
+        echo "[Watcher] Warning: Valve UpToDateCheck failed for PatchVersion $PATCH_VERSION."
+    fi
+else
+    echo "[Watcher] Warning: no PatchVersion in $STEAM_INF."
+fi
+
 # Try local steamcmd
 STEAMCMD_BIN=$(command -v steamcmd || echo "/home/steam/steamcmd/steamcmd.sh")
 if [ -f "$STEAMCMD_BIN" ] || command -v steamcmd >/dev/null; then
-    REMOTE_BUILD_ID=$("$STEAMCMD_BIN" +login anonymous +app_info_print $CS2_APPID +quit | grep -A 5 'public' | grep 'buildid' | grep -oP '\d+' | tr -d '\r\n')
+    REMOTE_BUILD_ID=$("$STEAMCMD_BIN" +login anonymous +app_info_print $CS2_APPID +quit | grep -A 5 'public' | grep 'buildid' | grep -oP '\d+' | head -n 1)
 fi
 
 # Fallback to Web API with correct JSON path and User-Agent
 if [ -z "$REMOTE_BUILD_ID" ]; then
-    echo "[Watcher] steamcmd failed. Trying Web API..."
-    REMOTE_BUILD_ID=$(python3 -c "import urllib.request, json; req = urllib.request.Request('https://api.steamcmd.net/v1/info/730', headers={'User-Agent': 'Mozilla/5.0'}); print(json.loads(urllib.request.urlopen(req).read())['data']['730']['depots']['branches']['public']['buildid'])" 2>/dev/null)
+    echo "[Watcher] steamcmd failed. Trying api.steamcmd.net..."
+    REMOTE_BUILD_ID=$(python3 -c "import urllib.request, json, sys; req = urllib.request.Request(sys.argv[1] + '/v1/info/730', headers={'User-Agent': 'Mozilla/5.0'}); print(json.loads(urllib.request.urlopen(req, timeout=20).read())['data']['730']['depots']['branches']['public']['buildid'])" "$STEAMCMD_NET_API" 2>/dev/null)
 fi
 
-if [ -z "$LOCAL_BUILD_ID" ] || [ -z "$REMOTE_BUILD_ID" ]; then
-    echo "[Watcher] Build ID missing. Skipping."
+if [[ "$LOCAL_BUILD_ID" =~ ^[0-9]+$ ]] && [[ "$REMOTE_BUILD_ID" =~ ^[0-9]+$ ]]; then
+    echo "[Watcher] Build id: local $LOCAL_BUILD_ID, remote $REMOTE_BUILD_ID"
+    SIGNALS=$((SIGNALS + 1))
+    if [[ "$REMOTE_BUILD_ID" -gt "$LOCAL_BUILD_ID" ]]; then
+        # Valve's verdict, if it has one, is the more useful name for the restart.
+        UPDATE_TARGET=${UPDATE_TARGET:-"build-$REMOTE_BUILD_ID"}
+    elif [[ "$REMOTE_BUILD_ID" -lt "$LOCAL_BUILD_ID" ]]; then
+        echo "[Watcher] Remote build id is behind the install: its source is stale. Ignoring it."
+    fi
+else
+    echo "[Watcher] Build id unavailable (local '$LOCAL_BUILD_ID', remote '$REMOTE_BUILD_ID')."
+fi
+
+if [[ "$SIGNALS" -eq 0 ]]; then
+    echo "[Watcher] Could not tell whether an update is out. Skipping."
     exit 0
 fi
 
-echo "[Watcher] Local: $LOCAL_BUILD_ID, Remote: $REMOTE_BUILD_ID"
-
-if [[ "$LOCAL_BUILD_ID" == "$REMOTE_BUILD_ID" ]]; then
+if [ -z "$UPDATE_TARGET" ]; then
     echo "[Watcher] Up to date."
     exit 0
 fi
 
-echo "🚨 [Watcher] Update available!"
+echo "🚨 [Watcher] Update available ($UPDATE_TARGET)!"
 
 TOKEN=$(cat "$SA_DIR/token")
 CACERT="$SA_DIR/ca.crt"
@@ -79,17 +141,17 @@ set_fail_count() {
 }
 
 # restartedAt goes on the pod template - that is what actually rolls the pod.
-# The build marker and the reset fail count ride along on the Deployment's own
-# metadata in the same request.
+# The update marker (UPDATE_TARGET) and the reset fail count ride along on the
+# Deployment's own metadata in the same request.
 restart_server() {
     local date code
     date=$(date +%Y-%m-%dT%H:%M:%SZ)
-    code=$(patch_deployment "{\"metadata\":{\"annotations\":{\"$BUILD_ANNOTATION\":\"$REMOTE_BUILD_ID\",\"$FAIL_ANNOTATION\":\"0\"}},\"spec\":{\"strategy\":{\"type\":\"Recreate\"},\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":\"$date\"}}}}}")
+    code=$(patch_deployment "{\"metadata\":{\"annotations\":{\"$BUILD_ANNOTATION\":\"$UPDATE_TARGET\",\"$FAIL_ANNOTATION\":\"0\"}},\"spec\":{\"strategy\":{\"type\":\"Recreate\"},\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":\"$date\"}}}}}")
     if [[ "$code" != 2?? ]]; then
         echo "[Watcher] ERROR: restart patch failed with HTTP $code."
         return 1
     fi
-    echo "[Watcher] Restarted for build $REMOTE_BUILD_ID (HTTP $code)."
+    echo "[Watcher] Restarted for $UPDATE_TARGET (HTTP $code)."
     return 0
 }
 
@@ -109,11 +171,11 @@ RCON_FAIL_COUNT=$(printf '%s\n' "$ANNOTATIONS" | head -n 2 | tail -n 1)
 [[ "$RCON_FAIL_COUNT" =~ ^[0-9]+$ ]] || RCON_FAIL_COUNT=0
 
 # A restart only helps if the pod actually picks the update up on boot. If we
-# already restarted for this exact remote build and the install is still behind,
+# already restarted for this exact update and the install is still behind,
 # the update is failing inside the pod - restarting again every run just kicks
 # players in a loop and never converges.
-if [[ "$LAST_RESTART_BUILD" == "$REMOTE_BUILD_ID" ]]; then
-    echo "[Watcher] Already restarted for build $REMOTE_BUILD_ID, still installed at $LOCAL_BUILD_ID."
+if [[ "$LAST_RESTART_BUILD" == "$UPDATE_TARGET" ]]; then
+    echo "[Watcher] Already restarted for $UPDATE_TARGET, still installed at build ${LOCAL_BUILD_ID:-unknown}, PatchVersion ${PATCH_VERSION:-unknown}."
     echo "[Watcher] The update is failing inside the pod, not for want of a restart. Not restarting again."
     echo "[Watcher] Look for \"Error! App '730' state is 0x6\" in the server pod log, and"
     echo "[Watcher] /home/steam/Steam/logs/content_log.txt inside the pod for the reason."
