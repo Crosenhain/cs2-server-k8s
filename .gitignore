@@ -1,0 +1,17 @@
+# Real secrets, copied from secrets.yaml-example. Never commit. Anchored to the
+# root so it does not match the chart's own templates/secrets.yaml.
+/secrets.yaml
+
+# Python bytecode from running scripts/*.py locally
+__pycache__/
+*.pyc
+
+# `helm package` output
+*.tgz
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
